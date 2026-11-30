@@ -789,10 +789,13 @@ impl TouchGestureRecognizer {
             },
             TouchPhase::Ended => match mem::replace(&mut self.state, TouchGestureState::Idle) {
                 TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
+                    // A tap is hit-tested where the finger went down, not where it happened to
+                    // lift: small release jitter must not move a click off a small target.
+                    let tap_position = touch.start_position;
                     let tap_count = match &self.last_tap {
                         Some(tap)
                             if now.duration_since(tap.time) <= self.tuning.multi_tap_interval
-                                && (event.position - tap.position).magnitude()
+                                && (tap_position - tap.position).magnitude()
                                     <= f64::from(self.tuning.multi_tap_slop) =>
                         {
                             tap.count + 1
@@ -800,21 +803,21 @@ impl TouchGestureRecognizer {
                         _ => 1,
                     };
                     self.last_tap = Some(CompletedTap {
-                        position: event.position,
+                        position: tap_position,
                         time: now,
                         count: tap_count,
                     });
                     recognized.push(RecognizedTouchGesture::Tap {
                         down: MouseDownEvent {
                             button: MouseButton::Left,
-                            position: event.position,
+                            position: tap_position,
                             modifiers: Modifiers::default(),
                             click_count: tap_count,
                             first_mouse: false,
                         },
                         up: MouseUpEvent {
                             button: MouseButton::Left,
-                            position: event.position,
+                            position: tap_position,
                             modifiers: Modifiers::default(),
                             click_count: tap_count,
                         },
@@ -1322,7 +1325,9 @@ mod tests {
             panic!("expected tap, got {recognized:?}");
         };
         assert_eq!(down.click_count, 1);
-        assert_eq!(down.position, point(px(12.), px(11.)));
+        // A tap is hit-tested at the contact start, even with release jitter.
+        assert_eq!(down.position, point(px(10.), px(10.)));
+        assert_eq!(up.position, point(px(10.), px(10.)));
         assert_eq!(up.click_count, 1);
     }
 

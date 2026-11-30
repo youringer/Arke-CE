@@ -180,7 +180,7 @@ impl WindowsWindowInner {
             // Arke (#378): touchscreens speak WM_POINTER*, touchpads keep using Direct
             // Manipulation (see DM_POINTERHITTEST below) and mice keep using WM_MOUSE*.
             WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-                self.handle_pointer_msg(msg, wparam, lparam)
+                self.handle_pointer_msg(handle, msg, wparam, lparam)
             }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
@@ -463,8 +463,14 @@ impl WindowsWindowInner {
             (MK_LBUTTON, MouseButton::Left),
             (MK_RBUTTON, MouseButton::Right),
             (MK_MBUTTON, MouseButton::Middle),
-            (MK_XBUTTON1, MouseButton::Navigate(NavigationDirection::Back)),
-            (MK_XBUTTON2, MouseButton::Navigate(NavigationDirection::Forward)),
+            (
+                MK_XBUTTON1,
+                MouseButton::Navigate(NavigationDirection::Back),
+            ),
+            (
+                MK_XBUTTON2,
+                MouseButton::Navigate(NavigationDirection::Forward),
+            ),
         ]
         .into_iter()
         .filter(|(flag, _)| down.contains(*flag))
@@ -591,11 +597,18 @@ impl WindowsWindowInner {
 
     /// Arke (#378): feed touchscreen contacts into GPUI's touch gesture recognizer.
     ///
-    /// `WM_POINTER*` lParam holds client coordinates, and `GET_POINTERID_WPARAM(wParam)` is the
+    /// `WM_POINTER*` lParam holds screen coordinates, which we convert to client coordinates,
+    /// and `GET_POINTERID_WPARAM(wParam)` is the
     /// pointer id. We return 0 for touch pointers so `DefWindowProc` does not synthesize mouse
     /// messages from them; the recognizer turns a pan into a `ScrollEvent` and a tap into a
     /// mouse down/up pair. Mouse and touchpad pointers are left alone (None -> DefWindowProc).
-    fn handle_pointer_msg(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    fn handle_pointer_msg(
+        &self,
+        handle: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
         let pointer_id = wparam.loword() as u32;
         let mut pointer_type = POINTER_INPUT_TYPE::default();
         if unsafe { GetPointerType(pointer_id, &mut pointer_type) }.is_err()
@@ -612,12 +625,17 @@ impl WindowsWindowInner {
             WM_POINTERUP | WM_POINTERCAPTURECHANGED => TouchPhase::Ended,
             _ => TouchPhase::Moved,
         };
+        // WM_POINTER* carries *screen* coordinates, unlike WM_MOUSE* which carries client
+        // coordinates. Treating them as client coordinates shifts every touch down/right by the
+        // window's position (including the title bar), so taps land on the wrong control.
+        let mut client = POINT {
+            x: i32::from(lparam.signed_loword()),
+            y: i32::from(lparam.signed_hiword()),
+        };
+        // SAFETY: `handle` is the window receiving this message and `client` is writable.
+        let _ = unsafe { ScreenToClient(handle, &mut client) };
         let scale_factor = self.state.scale_factor.get();
-        let position = logical_point(
-            lparam.signed_loword() as f32,
-            lparam.signed_hiword() as f32,
-            scale_factor,
-        );
+        let position = logical_point(client.x as f32, client.y as f32, scale_factor);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(0);
