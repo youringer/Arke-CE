@@ -631,33 +631,32 @@ fn office_pids() -> HashSet<u32> {
     found
 }
 
-/// Waits until the presentation process launched for this file exits. Returns `false` when no
-/// new process appeared (an already running Office instance consumed the file), in which case
-/// the caller falls back to watching the cache copy itself.
-fn wait_for_office_close(before: &HashSet<u32>) -> bool {
+/// Polls the presentation apps once a second and returns as soon as any PowerPoint/WPS process
+/// seen since the open disappears. The caller only uploads when the cache copy actually changed,
+/// so an unrelated presentation closing cannot trigger a false upload.
+fn wait_for_office_close() -> bool {
     // Give a slow Office/WPS start a minute to show up.
     let appeared = Instant::now() + Duration::from_secs(60);
-    let mut tracked = HashSet::new();
+    let mut seen = HashSet::new();
     while Instant::now() < appeared {
-        tracked = office_pids().difference(before).copied().collect();
-        if !tracked.is_empty() {
+        seen.extend(office_pids());
+        if !seen.is_empty() {
             break;
         }
         std::thread::sleep(Duration::from_secs(1));
     }
-    if tracked.is_empty() {
+    if seen.is_empty() {
         return false;
     }
     // Safety net: never hold a worker thread forever if a process is left open. This is far
     // longer than a normal edit and is not the usual path; the loop exits as soon as it can.
     let give_up = Instant::now() + Duration::from_hours(8);
     while Instant::now() < give_up {
-        let still_open = office_pids()
-            .difference(before)
-            .any(|pid| tracked.contains(pid));
-        if !still_open {
+        let now = office_pids();
+        if seen.iter().any(|pid| !now.contains(pid)) {
             return true;
         }
+        seen.extend(now);
         std::thread::sleep(Duration::from_secs(1));
     }
     true
@@ -693,9 +692,8 @@ impl RemoteShell {
             .ok()
             .and_then(|meta| meta.modified().ok())
             .unwrap_or_else(|| before_stat.modified.unwrap_or(SystemTime::UNIX_EPOCH));
-        let office_before = office_pids();
         self.inner.open(local, None)?;
-        if !wait_for_office_close(&office_before) {
+        if !wait_for_office_close() {
             // An already running Office instance may have consumed the file without a new
             // process: fall back to watching the cache copy for a settled save.
             wait_for_local_save(local, baseline, before_stat.size);
