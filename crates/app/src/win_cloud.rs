@@ -52,7 +52,7 @@ fn cloud_filters_supported() -> bool {
                 windows::core::PCWSTR(subkey.as_ptr()),
                 None,
                 KEY_READ,
-                &mut key,
+                &raw mut key,
             )
         }
         .is_err()
@@ -68,10 +68,11 @@ fn cloud_filters_supported() -> bool {
                 None,
                 None,
                 None,
-                Some(&mut needed),
+                Some(&raw mut needed),
             )
         };
         if sized.is_err() {
+            // SAFETY: closes the registry handle opened above on every early return.
             let _ = unsafe { RegCloseKey(key) };
             return false;
         }
@@ -85,10 +86,11 @@ fn cloud_filters_supported() -> bool {
                 None,
                 None,
                 Some(buf.as_mut_ptr().cast::<u8>()),
-                Some(&mut len),
+                Some(&raw mut len),
             )
         }
         .is_ok();
+        // SAFETY: closes the registry handle opened above.
         let _ = unsafe { RegCloseKey(key) };
         if !ok {
             return false;
