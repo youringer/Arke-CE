@@ -30,8 +30,81 @@ use crate::shell::CloudScan;
 /// Most items read per folder; past that the rest show their attribute state only.
 const MAX_ITEMS: usize = 20_000;
 
+/// Cloud Files delay-load DLLs are absent on some older Windows 10 builds; calling them there
+/// raises 0xC06D007E on the cloud-scan thread. Only use the API on Windows 11 and newer.
+fn cloud_filters_supported() -> bool {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut subkey: Vec<u16> = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+            .encode_utf16()
+            .collect();
+        subkey.push(0);
+        let mut name: Vec<u16> = "CurrentBuild".encode_utf16().collect();
+        name.push(0);
+        let mut key = HKEY::default();
+        // SAFETY: null-terminated UTF-16 strings and a valid out handle.
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                windows::core::PCWSTR(subkey.as_ptr()),
+                None,
+                KEY_READ,
+                &mut key,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        let mut needed = 0u32;
+        // SAFETY: size-only query writes to `needed`.
+        let sized = unsafe {
+            RegQueryValueExW(
+                key,
+                windows::core::PCWSTR(name.as_ptr()),
+                None,
+                None,
+                None,
+                Some(&mut needed),
+            )
+        };
+        if sized.is_err() {
+            let _ = unsafe { RegCloseKey(key) };
+            return false;
+        }
+        let mut buf = vec![0u16; needed as usize / 2 + 1];
+        let mut len = needed;
+        // SAFETY: `buf` has room for `needed` bytes and `len` is its valid size.
+        let ok = unsafe {
+            RegQueryValueExW(
+                key,
+                windows::core::PCWSTR(name.as_ptr()),
+                None,
+                None,
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut len),
+            )
+        }
+        .is_ok();
+        let _ = unsafe { RegCloseKey(key) };
+        if !ok {
+            return false;
+        }
+        String::from_utf16_lossy(&buf[..len as usize / 2])
+            .trim()
+            .parse::<u32>()
+            .is_ok_and(|build| build >= 22000)
+    })
+}
+
 /// Whether `dir` is inside a Cloud Files sync root.
 pub(crate) fn in_sync_root(dir: &Path) -> bool {
+    if !cloud_filters_supported() {
+        return false;
+    }
     let wide = HSTRING::from(dir.as_os_str());
     let mut info = CF_SYNC_ROOT_BASIC_INFO::default();
     let size = size_of::<CF_SYNC_ROOT_BASIC_INFO>() as u32;
