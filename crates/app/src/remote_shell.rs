@@ -250,9 +250,12 @@ pub(crate) fn start(
             Arc::new(NoHttp)
         }
     };
+    let cache_dir = std::env::temp_dir().join("Arke").join("remote");
+    // The cache is created on the first remote open; ensure it exists before that first use.
+    let _ = std::fs::create_dir_all(&cache_dir);
     let remotes = Remotes::new(arke_remote::RemotesConfig {
         known_hosts,
-        cache_dir: std::env::temp_dir().join("Arke").join("remote"),
+        cache_dir,
         secrets: Arc::new(arke_remote::creds::CredentialManager),
         transport,
         portable: Arc::new(arke_remote::wpd::Wpd::new()),

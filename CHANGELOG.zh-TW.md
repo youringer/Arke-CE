@@ -2,7 +2,7 @@
 
 由 `cargo xtask version` 從 `.changeset/` 的檔案產生；英文版是 [CHANGELOG.md](CHANGELOG.md)。
 
-## 0.9.9 (2026-12-01)
+## 0.9.10 (2026-12-01)
 
 ### 修正
 
