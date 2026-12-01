@@ -44,6 +44,86 @@ fn is_touch_synthesized_mouse_message() -> bool {
     extra & SIGNATURE_MASK == MI_WP_SIGNATURE
 }
 
+/// Windows build number, read from the registry once. Zero means unknown; an unknown build is
+/// treated as legacy so older systems never enter the newer WM_POINTER path.
+fn windows_build() -> u32 {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| {
+        let mut subkey: Vec<u16> = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+            .encode_utf16()
+            .collect();
+        subkey.push(0);
+        let mut name: Vec<u16> = "CurrentBuild".encode_utf16().collect();
+        name.push(0);
+        let mut key = HKEY::default();
+        // SAFETY: `subkey` is a null-terminated UTF-16 string and `key` is a valid out pointer.
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                KEY_READ,
+                &mut key,
+            )
+        }
+        .is_err()
+        {
+            return 0;
+        }
+        let mut needed = 0u32;
+        // SAFETY: `name` is null-terminated; querying size only writes to `needed`.
+        if unsafe {
+            RegQueryValueExW(
+                key,
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                None,
+                Some(&mut needed),
+            )
+        }
+        .is_err()
+        {
+            // SAFETY: closes the handle opened above.
+            let _ = unsafe { RegCloseKey(key) };
+            return 0;
+        }
+        let mut buf = vec![0u16; needed as usize / 2 + 1];
+        let mut len = needed;
+        // SAFETY: `buf` has room for `needed` bytes and `len` is its valid size.
+        let ok = unsafe {
+            RegQueryValueExW(
+                key,
+                PCWSTR(name.as_ptr()),
+                None,
+                None,
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut len),
+            )
+        }
+        .is_ok();
+        // SAFETY: closes the handle opened above.
+        let _ = unsafe { RegCloseKey(key) };
+        if ok {
+            String::from_utf16_lossy(&buf[..len as usize / 2])
+                .trim()
+                .parse()
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    })
+}
+
+/// Windows 10 21H1 and older can crash in the newer pointer path. Leave WM_POINTER* to
+/// `DefWindowProc` there and consume the synthesized mouse messages instead.
+fn legacy_pointer_messages() -> bool {
+    windows_build() < 22000
+}
+
 /// How to treat the mouse messages Windows synthesizes from a finger.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TouchMouseMode {
@@ -609,6 +689,9 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        if legacy_pointer_messages() {
+            return None;
+        }
         let pointer_id = wparam.loword() as u32;
         let mut pointer_type = POINTER_INPUT_TYPE::default();
         if unsafe { GetPointerType(pointer_id, &mut pointer_type) }.is_err()
