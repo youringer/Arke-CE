@@ -16,6 +16,7 @@ mod keyboard;
 mod platform;
 mod system_notifications;
 mod system_settings;
+mod touch;
 mod util;
 mod virtual_drop;
 mod vsync;

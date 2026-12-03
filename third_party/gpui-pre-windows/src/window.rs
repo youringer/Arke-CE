@@ -29,6 +29,7 @@ use windows::{
 };
 
 use crate::direct_manipulation::DirectManipulationHandler;
+use crate::touch::Touches;
 use crate::*;
 use gpui::*;
 
@@ -89,6 +90,9 @@ pub struct WindowsWindowState {
     /// Buttons pressed in the client area and not yet released, one bit each (see
     /// `handle_capture_changed_msg` in `events.rs`).
     pub pressed_buttons: Cell<u8>,
+    /// Arke: touch screen contacts in progress, reported to GPUI as touch events (see
+    /// `touch.rs`).
+    pub touches: Touches,
 
     pub display: Cell<WindowsDisplay>,
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
@@ -203,6 +207,7 @@ impl WindowsWindowState {
             nc_button_pressed: Cell::new(nc_button_pressed),
             activate_on_release: Cell::new(false),
             pressed_buttons: Cell::new(0),
+            touches: Touches::default(),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),
@@ -1283,9 +1288,8 @@ impl WindowsDragDropHandler {
 /// path of those (see `virtual_drop.rs`); else `None`.
 pub(crate) unsafe fn dropped_paths(idata_obj: &IDataObject) -> Option<SmallVec<[PathBuf; 2]>> {
     unsafe { listed_paths(idata_obj) }.or_else(|| {
-        crate::virtual_drop::offers_virtual_files(idata_obj).then(|| {
-            SmallVec::from_elem(PathBuf::from(crate::virtual_drop::VIRTUAL_DROP_ROOT), 1)
-        })
+        crate::virtual_drop::offers_virtual_files(idata_obj)
+            .then(|| SmallVec::from_elem(PathBuf::from(crate::virtual_drop::VIRTUAL_DROP_ROOT), 1))
     })
 }
 

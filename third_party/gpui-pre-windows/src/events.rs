@@ -31,151 +31,6 @@ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
-/// Arke (#378): Windows synthesizes `WM_LBUTTON*` / `WM_MOUSEMOVE` for touchscreens and marks
-/// them with this signature in the message extra info. Treating them as plain mouse presses is
-/// wrong: a finger drag starts a marquee selection instead of scrolling, and the app never sees
-/// a touch contact at all. Feed them into GPUI's touch recognizer instead, which turns a tap into
-/// a click, a drag into a pan and a held contact into a long press.
-fn is_touch_synthesized_mouse_message() -> bool {
-    const SIGNATURE_MASK: isize = 0xFFFF_FF00;
-    const MI_WP_SIGNATURE: isize = 0xFF51_5700;
-    // SAFETY: no arguments; reads the extra info of the message currently being dispatched.
-    let extra = unsafe { GetMessageExtraInfo() }.0;
-    extra & SIGNATURE_MASK == MI_WP_SIGNATURE
-}
-
-/// Windows build number, read from the registry once. Zero means unknown; an unknown build is
-/// treated as legacy so older systems never enter the newer WM_POINTER path.
-fn windows_build() -> u32 {
-    use windows::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-    };
-    static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BUILD.get_or_init(|| {
-        let mut subkey: Vec<u16> = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
-            .encode_utf16()
-            .collect();
-        subkey.push(0);
-        let mut name: Vec<u16> = "CurrentBuild".encode_utf16().collect();
-        name.push(0);
-        let mut key = HKEY::default();
-        // SAFETY: `subkey` is a null-terminated UTF-16 string and `key` is a valid out pointer.
-        if unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                PCWSTR(subkey.as_ptr()),
-                None,
-                KEY_READ,
-                &mut key,
-            )
-        }
-        .is_err()
-        {
-            return 0;
-        }
-        let mut needed = 0u32;
-        // SAFETY: `name` is null-terminated; querying size only writes to `needed`.
-        if unsafe {
-            RegQueryValueExW(
-                key,
-                PCWSTR(name.as_ptr()),
-                None,
-                None,
-                None,
-                Some(&mut needed),
-            )
-        }
-        .is_err()
-        {
-            // SAFETY: closes the handle opened above.
-            let _ = unsafe { RegCloseKey(key) };
-            return 0;
-        }
-        let mut buf = vec![0u16; needed as usize / 2 + 1];
-        let mut len = needed;
-        // SAFETY: `buf` has room for `needed` bytes and `len` is its valid size.
-        let ok = unsafe {
-            RegQueryValueExW(
-                key,
-                PCWSTR(name.as_ptr()),
-                None,
-                None,
-                Some(buf.as_mut_ptr().cast::<u8>()),
-                Some(&mut len),
-            )
-        }
-        .is_ok();
-        // SAFETY: closes the handle opened above.
-        let _ = unsafe { RegCloseKey(key) };
-        if ok {
-            String::from_utf16_lossy(&buf[..len as usize / 2])
-                .trim()
-                .parse()
-                .unwrap_or(0)
-        } else {
-            0
-        }
-    })
-}
-
-/// Windows 10 21H1 and older can crash in the newer pointer path. Leave WM_POINTER* to
-/// `DefWindowProc` there and consume the synthesized mouse messages instead.
-fn legacy_pointer_messages() -> bool {
-    windows_build() < 22000
-}
-
-/// How to treat the mouse messages Windows synthesizes from a finger.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TouchMouseMode {
-    /// Drop synthetic mouse messages when real `WM_POINTER*` touch contacts are arriving;
-    /// otherwise translate them into touch events. This is the default: it works both on devices
-    /// that send pointer messages and on older touchscreens that only synthesize mouse messages.
-    Auto,
-    /// The device also sends `WM_POINTER*`; drop the synthetic mouse messages.
-    PointerOnly,
-    /// No `WM_POINTER*` on this device: translate the synthetic messages into touch events.
-    Touch,
-    /// Legacy fallback: let them through as ordinary mouse input.
-    Mouse,
-}
-
-/// Set as soon as a genuine touch pointer is observed, so an `Auto` mode never creates a second
-/// synthetic contact alongside the real one.
-static POINTER_TOUCH_SEEN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn touch_mouse_mode() -> TouchMouseMode {
-    static MODE: std::sync::OnceLock<TouchMouseMode> = std::sync::OnceLock::new();
-    let configured = *MODE.get_or_init(|| {
-        // Keep the old opt-in name working for anyone who set it while debugging #378.
-        if std::env::var("ARKE_TOUCH_POINTER_ONLY")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        {
-            return TouchMouseMode::PointerOnly;
-        }
-        match std::env::var("ARKE_TOUCH_MODE").as_deref() {
-            Ok("pointer-only") | Ok("pointer") => TouchMouseMode::PointerOnly,
-            Ok("mouse") | Ok("legacy") => TouchMouseMode::Mouse,
-            Ok("touch") | Ok("synthetic") => TouchMouseMode::Touch,
-            _ => TouchMouseMode::Auto,
-        }
-    });
-    match configured {
-        TouchMouseMode::Auto => {
-            if POINTER_TOUCH_SEEN.load(Ordering::Relaxed) {
-                TouchMouseMode::PointerOnly
-            } else {
-                TouchMouseMode::Touch
-            }
-        }
-        other => other,
-    }
-}
-
-/// Pointer ids from `WM_POINTER*` start at 1; reserve an id for synthetic contacts so the two
-/// paths can never be mistaken for the same finger.
-const SYNTHETIC_TOUCH_ID: u64 = u64::MAX;
-
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
 /// because the coordination is inherently cross-window: while window A is
@@ -259,9 +114,11 @@ impl WindowsWindowInner {
             WM_DESTROY => self.handle_destroy_msg(handle),
             // Arke (#378): touchscreens speak WM_POINTER*, touchpads keep using Direct
             // Manipulation (see DM_POINTERHITTEST below) and mice keep using WM_MOUSE*.
-            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-                self.handle_pointer_msg(handle, msg, wparam, lparam)
+            // Arke: a finger on a touch screen is a touch, not a mouse (see `touch.rs`).
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+                self.handle_pointer_msg(handle, wparam)
             }
+            WM_POINTERCAPTURECHANGED => self.handle_pointer_capture_changed_msg(wparam),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -505,18 +362,6 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
-        if is_touch_synthesized_mouse_message() {
-            match touch_mouse_mode() {
-                TouchMouseMode::PointerOnly => return Some(0),
-                TouchMouseMode::Touch => {
-                    self.dispatch_synthetic_touch(TouchPhase::Moved, lparam);
-                    return Some(0);
-                }
-                TouchMouseMode::Mouse => {}
-                // `touch_mouse_mode()` resolves Auto to Touch or PointerOnly before returning.
-                TouchMouseMode::Auto => {}
-            }
-        }
         self.start_tracking_mouse(handle, TME_LEAVE);
         self.restore_cursor_after_hide();
 
@@ -675,88 +520,62 @@ impl WindowsWindowInner {
         answer as isize
     }
 
-    /// Arke (#378): feed touchscreen contacts into GPUI's touch gesture recognizer.
-    ///
-    /// `WM_POINTER*` lParam holds screen coordinates, which we convert to client coordinates,
-    /// and `GET_POINTERID_WPARAM(wParam)` is the
-    /// pointer id. We return 0 for touch pointers so `DefWindowProc` does not synthesize mouse
-    /// messages from them; the recognizer turns a pan into a `ScrollEvent` and a tap into a
-    /// mouse down/up pair. Mouse and touchpad pointers are left alone (None -> DefWindowProc).
-    fn handle_pointer_msg(
-        &self,
-        handle: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> Option<isize> {
-        if legacy_pointer_messages() {
+    /// Arke: a touch screen contact went down, moved or lifted. It is reported to GPUI as a touch
+    /// event and not passed on, so Windows makes no mouse messages for it; GPUI's recognizer
+    /// turns taps into clicks and drags into scrolling (#378). Other pointers (pen, touchpad)
+    /// go to `DefWindowProc`, which makes mouse messages of them as before.
+    fn handle_pointer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        let pointer = u32::from(wparam.loword());
+        let mut info = POINTER_INFO::default();
+        // SAFETY: a valid out pointer.
+        unsafe { GetPointerInfo(pointer, &raw mut info) }.ok()?;
+        if info.pointerType != PT_TOUCH {
             return None;
         }
-        let pointer_id = wparam.loword() as u32;
-        let mut pointer_type = POINTER_INPUT_TYPE::default();
-        if unsafe { GetPointerType(pointer_id, &mut pointer_type) }.is_err()
-            || pointer_type != PT_TOUCH
-        {
-            return None;
-        }
-        // Remember that this device speaks WM_POINTER* so Auto mode stops translating any
-        // synthetic mouse messages that Windows might still emit alongside it.
-        POINTER_TOUCH_SEEN.store(true, Ordering::Relaxed);
-
-        let phase = match msg {
-            WM_POINTERDOWN => TouchPhase::Started,
-            WM_POINTERUP | WM_POINTERCAPTURECHANGED => TouchPhase::Ended,
-            _ => TouchPhase::Moved,
-        };
-        // WM_POINTER* carries *screen* coordinates, unlike WM_MOUSE* which carries client
-        // coordinates. Treating them as client coordinates shifts every touch down/right by the
-        // window's position (including the title bar), so taps land on the wrong control.
-        let mut client = POINT {
-            x: i32::from(lparam.signed_loword()),
-            y: i32::from(lparam.signed_hiword()),
-        };
-        // SAFETY: `handle` is the window receiving this message and `client` is writable.
-        let _ = unsafe { ScreenToClient(handle, &mut client) };
-        let scale_factor = self.state.scale_factor.get();
-        let position = logical_point(client.x as f32, client.y as f32, scale_factor);
-
+        let touches = &self.state.touches;
         let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(0);
+            return touches.missed(pointer, info.pointerFlags).then_some(0);
         };
-        let input = PlatformInput::Touch(TouchEvent {
-            id: TouchId(u64::from(pointer_id)),
-            phase,
-            position,
-            ..Default::default()
-        });
-        let handled = !func(input).propagate;
+        let Some((id, phase)) = touches.event(pointer, info.pointerFlags) else {
+            self.state.callbacks.input.set(Some(func));
+            return None;
+        };
+        let mut at = info.ptPixelLocation;
+        // SAFETY: `handle` is this window; a valid in/out pointer.
+        unsafe { ScreenToClient(handle, &raw mut at).ok().log_err() };
+        let position = logical_point(at.x as f32, at.y as f32, self.state.scale_factor.get());
+        if !touches.moved_to(id, position) && phase == TouchPhase::Moved {
+            self.state.callbacks.input.set(Some(func));
+            return Some(0);
+        }
+        for unheard in touches.take_unheard() {
+            func(touch_event(unheard, TouchPhase::Cancelled, position));
+        }
+        func(touch_event(id, phase, position));
         self.state.callbacks.input.set(Some(func));
-        // Always consume: a touch pan must not also produce a mouse drag / marquee selection.
-        let _ = handled;
         Some(0)
     }
 
-    /// Convert a touch-synthesized mouse message into a real touch contact. Devices that do not
-    /// send `WM_POINTER*` otherwise look like a mouse to GPUI, so a finger drag draws a marquee
-    /// instead of scrolling and no tap or long-press gesture is ever recognized.
-    fn dispatch_synthetic_touch(&self, phase: TouchPhase, lparam: LPARAM) {
-        let scale_factor = self.state.scale_factor.get();
-        let position = logical_point(
-            lparam.signed_loword() as f32,
-            lparam.signed_hiword() as f32,
-            scale_factor,
-        );
+    /// Arke: the window lost a pointer it was following; a touch on it is cancelled.
+    fn handle_pointer_capture_changed_msg(&self, wparam: WPARAM) -> Option<isize> {
+        let pointer = u32::from(wparam.loword());
+        let touches = &self.state.touches;
         let Some(mut func) = self.state.callbacks.input.take() else {
-            return;
+            return touches
+                .missed(pointer, POINTER_FLAGS(POINTER_FLAG_CANCELED.0))
+                .then_some(0);
         };
-        let input = PlatformInput::Touch(TouchEvent {
-            id: TouchId(SYNTHETIC_TOUCH_ID),
-            phase,
-            position,
-            ..Default::default()
-        });
-        func(input);
+        let Some(id) = touches.lost(pointer) else {
+            self.state.callbacks.input.set(Some(func));
+            return None;
+        };
+        let position = self.state.mouse_position.get();
+        for unheard in touches.take_unheard() {
+            func(touch_event(unheard, TouchPhase::Cancelled, position));
+        }
+        func(touch_event(id, TouchPhase::Cancelled, position));
         self.state.callbacks.input.set(Some(func));
+        Some(0)
     }
 
     fn handle_mouse_down_msg(
@@ -765,20 +584,6 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        // Arke (#378): handle the mouse messages Windows synthesizes from a finger before
-        // SetCapture, so a synthetic touch press never captures the mouse as a drag.
-        if is_touch_synthesized_mouse_message() {
-            match touch_mouse_mode() {
-                TouchMouseMode::PointerOnly => return Some(0),
-                TouchMouseMode::Touch => {
-                    self.dispatch_synthetic_touch(TouchPhase::Started, lparam);
-                    return Some(0);
-                }
-                TouchMouseMode::Mouse => {}
-                // `touch_mouse_mode()` resolves Auto to Touch or PointerOnly before returning.
-                TouchMouseMode::Auto => {}
-            }
-        }
         unsafe { SetCapture(handle) };
         let pressed = &self.state.pressed_buttons;
         pressed.set(pressed.get() | button_bit(button));
@@ -812,19 +617,6 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        // Arke (#378): a finger release must not release a mouse capture we never took.
-        if is_touch_synthesized_mouse_message() {
-            match touch_mouse_mode() {
-                TouchMouseMode::PointerOnly => return Some(0),
-                TouchMouseMode::Touch => {
-                    self.dispatch_synthetic_touch(TouchPhase::Ended, lparam);
-                    return Some(0);
-                }
-                TouchMouseMode::Mouse => {}
-                // `touch_mouse_mode()` resolves Auto to Touch or PointerOnly before returning.
-                TouchMouseMode::Auto => {}
-            }
-        }
         // Before releasing the capture: that sends `WM_CAPTURECHANGED`, which isn't a lost press.
         let pressed = &self.state.pressed_buttons;
         pressed.set(pressed.get() & !button_bit(button));
@@ -2235,6 +2027,17 @@ pub(crate) fn mouse_activate_answer(hit_test: u32, mouse_message: u32) -> u32 {
     } else {
         MA_ACTIVATE
     }
+}
+
+/// Arke: a touch event for GPUI's recognizer (see `handle_pointer_msg`).
+fn touch_event(id: TouchId, phase: TouchPhase, position: Point<Pixels>) -> PlatformInput {
+    PlatformInput::Touch(TouchEvent {
+        id,
+        phase,
+        position,
+        predicted_position: None,
+        force: None,
+    })
 }
 
 /// One bit per mouse button, for the window state's `pressed_buttons`.
