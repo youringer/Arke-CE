@@ -1,3 +1,17 @@
+#![allow(
+    clippy::bool_to_int_with_if,
+    clippy::cast_possible_wrap,
+    clippy::collapsible_if,
+    clippy::map_unwrap_or,
+    clippy::match_same_arms,
+    clippy::missing_const_for_fn,
+    clippy::redundant_closure_for_method_calls,
+    clippy::too_many_lines,
+    clippy::unnecessary_sort_by,
+    clippy::unnested_or_patterns,
+    clippy::unused_self
+)]
+
 //! Arke CUI: a yazi-style terminal file manager with Arke's local and WebDAV locations.
 //!
 //! Keys: j/k or arrows move, Enter opens, h/Backspace goes up, Tab switches pane,
