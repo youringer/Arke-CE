@@ -5,6 +5,7 @@ members = [
     "crates/app",
     "crates/indexd",
     "crates/remote",
+    "crates/cui",
     "tools/genfiles",
     "tools/genicon",
     "tools/xtask",

@@ -1,0 +1,19 @@
+[package]
+name = "arke-cui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Arke terminal file manager (yazi-style) with local and WebDAV locations"
+
+[dependencies]
+arke-core = { workspace = true }
+arke-remote = { workspace = true }
+anyhow = { workspace = true }
+serde_json = "1"
+ratatui = "0.29"
+crossterm = "0.28"
+
+[lints]
+workspace = true
