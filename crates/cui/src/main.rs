@@ -9,7 +9,8 @@
     clippy::too_many_lines,
     clippy::unnecessary_sort_by,
     clippy::unnested_or_patterns,
-    clippy::unused_self
+    clippy::unused_self,
+    reason = "the CUI keeps a compact event loop and terminal layout helpers"
 )]
 
 //! Arke CUI: a yazi-style terminal file manager with Arke's local and WebDAV locations.
